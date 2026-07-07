@@ -169,17 +169,47 @@ def floquet(
 
     if certify:
         info.certificate = _certify(system, Ef, Tf, ampsf, ratiosf, phasesf, Vs, qe, modes, rtol)
-        if plan.emulated_bits is not None and info.certificate > max(1e3 * rtol, 1e-9):
-            raise RuntimeError(
-                f"emulated-tier fingerprint gate FAILED: certificate {info.certificate:.2e} "
-                f"exceeds the gate for rtol={rtol:g} — do not use these results "
-                "(known silent-corruption regimes exist; fall back to precision='c128')"
+        if plan.emulated_bits is not None:
+            # fingerprint = ratio test against a native solve at the SAME rtol:
+            # at loose tolerances the absolute certificate measures integrator
+            # error, which emulation shares; corruption shows as a large ratio.
+            native_cert = _native_reference_certificate(
+                system, Ef, Tf, ampsf, ratiosf, phasesf, Vs, rtol, atol
+            )
+            gate = max(3.0 * native_cert, 1e3 * rtol)
+            if info.certificate > gate:
+                raise RuntimeError(
+                    f"emulated-tier fingerprint gate FAILED: certificate {info.certificate:.2e} vs "
+                    f"native-reference {native_cert:.2e} (gate {gate:.2e}) — do not use these results "
+                    "(known silent-corruption regimes exist; fall back to precision='c128')"
+                )
+            info.warnings.append(
+                f"emulated fingerprint: certificate {info.certificate:.2e} vs native {native_cert:.2e} (pass)"
             )
 
     qe = qe.reshape(*batch_shape, D)
     modes = modes.reshape(*batch_shape, D, D)
     Uout = Uf.reshape(*batch_shape, D, D) if (store_propagator and Uf is not None) else None
     return FloquetResult(quasienergies=qe, modes=modes, T=Tf.reshape(batch_shape), info=info, U=Uout, _micromotion=micromotion)
+
+
+def _native_reference_certificate(system, Ef, Tf, ampsf, ratiosf, phasesf, Vs, rtol, atol):
+    """Certificate of a *native* same-rtol solve on the first point — the
+    baseline the emulated fingerprint ratio-tests against."""
+    U, _ = ipode.solve_monodromy(
+        jnp.asarray(Ef[:1]), jnp.asarray(Tf[:1]),
+        jnp.asarray(ampsf[:, :1]), jnp.asarray(ratiosf[:, :1]), jnp.asarray(phasesf[:, :1]),
+        Vs, cdtype=jnp.complex128, rtol=rtol, atol=atol,
+    )
+    qe_n, phi_n, _ = _eig_stage(U, jnp.asarray(Tf[:1]))
+    qe_n = np.asarray(qe_n, dtype=np.float64)
+    phi_n = np.asarray(phi_n, dtype=np.complex128)
+    U_ref, _ = ipode.solve_monodromy(
+        jnp.asarray(Ef[:1]), jnp.asarray(Tf[:1]),
+        jnp.asarray(ampsf[:, :1]), jnp.asarray(ratiosf[:, :1]), jnp.asarray(phasesf[:, :1]),
+        Vs, cdtype=jnp.complex128, rtol=rtol / 100, atol=rtol / 100,
+    )
+    return validate.monodromy_residual(np.asarray(U_ref)[0], qe_n[0], phi_n[0], float(Tf[0]))
 
 
 def _certify(system, Ef, Tf, ampsf, ratiosf, phasesf, Vs, qe, modes, rtol, npoints=2):
